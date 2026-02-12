@@ -25,6 +25,18 @@ object Client {
   private final case class MemberChange(event: MemberEvent) extends Command
   private final case class ReachabilityChange(reachabilityEvent: ReachabilityEvent) extends Command
 
+  // Authentication protocol
+  case class RegisterUser(username: String, password: String) extends Command
+  case class LoginUser(username: String, password: String) extends Command
+  case class AuthResponse(response: blackjack.security.AuthMessage) extends Command
+  case class AuthError(message: String) extends Command
+  case class LogoutUser() extends Command
+  
+  // Session management
+  var currentSessionToken: Option[String] = None
+  var pendingChallenge: Option[blackjack.security.AuthChallenge] = None
+  var pendingPassword: Option[String] = None
+
   val members = new ObservableHashSet[User]()
   val unreachables = new ObservableHashSet[Address]()
   var roomList = new ObservableHashSet[User]()
@@ -378,7 +390,56 @@ object Client {
             Behaviors.same
           case StartJoin(name) =>
             nameOpt = Option(name)
-            remoteOpt.foreach (_ ! Server.JoinChat(name, context.self))
+            // Check if we have a valid session token
+            currentSessionToken match {
+              case Some(token) =>
+                // Use authenticated join
+                remoteOpt.foreach (_ ! Server.AuthenticatedJoinChat(token, context.self))
+              case None =>
+                // No authentication - this will be rejected by the server
+                context.log.warning("Attempting to join without authentication")
+                remoteOpt.foreach (_ ! Server.JoinChat(name, context.self))
+            }
+            Behaviors.same
+            
+          // ═══════════════════════════════════════════════════════════════════
+          // AUTHENTICATION HANDLERS
+          // ═══════════════════════════════════════════════════════════════════
+          
+          case RegisterUser(username, password) =>
+            context.log.info("Registering user: {}", username)
+            val request = blackjack.security.RegisterRequest(username, password)
+            remoteOpt.foreach(_ ! Server.Register(request, context.self))
+            Behaviors.same
+            
+          case LoginUser(username, password) =>
+            context.log.info("Logging in user: {}", username)
+            pendingPassword = Some(password) // Store for challenge response
+            val request = blackjack.security.LoginRequest(username)
+            remoteOpt.foreach(_ ! Server.Login(request, context.self))
+            Behaviors.same
+            
+          case AuthResponse(response) =>
+            handleAuthResponse(response, context)
+            Behaviors.same
+            
+          case AuthError(message) =>
+            context.log.error("Authentication error: {}", message)
+            Platform.runLater {
+              // Show error to user - you'll need to implement this in your UI
+              // For now, just log it
+              println(s"Authentication Error: $message")
+            }
+            Behaviors.same
+            
+          case LogoutUser() =>
+            currentSessionToken.foreach { token =>
+              val request = blackjack.security.LogoutRequest(token)
+              remoteOpt.foreach(_ ! Server.Logout(request, context.self))
+              currentSessionToken = None
+              pendingChallenge = None
+              pendingPassword = None
+            }
             Behaviors.same
           case Client.Joined(x) =>
             Platform.runLater {
@@ -394,4 +455,88 @@ object Client {
       })
       defaultBehavior.get
       }
+      
+  // ═══════════════════════════════════════════════════════════════════════
+  // AUTHENTICATION HELPER FUNCTIONS
+  // ═══════════════════════════════════════════════════════════════════════
+  
+  private def handleAuthResponse(response: blackjack.security.AuthMessage, context: akka.actor.typed.scaladsl.ActorContext[Command]): Unit = {
+    response match {
+      case blackjack.security.RegisterResponse(success, message, username) =>
+        context.log.info("Registration response: success={}, message={}", success, message)
+        Platform.runLater {
+          println(s"Registration: $message")
+          if (success) {
+            println(s"Successfully registered user: ${username.getOrElse("unknown")}")
+          }
+        }
+        
+      case challenge: blackjack.security.AuthChallenge =>
+        context.log.info("Received authentication challenge")
+        pendingChallenge = Some(challenge)
+        
+        // Respond to the challenge using the stored password
+        pendingPassword match {
+          case Some(password) =>
+            // The challenge response should use the client's timestamp, not the server's
+            val clientTimestamp = System.currentTimeMillis()
+            
+            // For the challenge response, we need to hash the password the same way the server does
+            // This should match the server's stored password hash
+            val passwordHash = hashPassword(password)
+            
+            val responseHash = blackjack.security.CryptoUtils.computeChallengeResponse(
+              nonce = challenge.nonce,
+              timestamp = clientTimestamp,
+              passwordHash = passwordHash
+            )
+            
+            val challengeResponse = blackjack.security.ChallengeResponse(
+              username = nameOpt.getOrElse(""), // Use the username from login
+              nonce = challenge.nonce,
+              timestamp = clientTimestamp,
+              response = responseHash
+            )
+            
+            remoteOpt.foreach(_ ! Server.ChallengeResponseReceived(challengeResponse, context.self))
+            pendingPassword = None // Clear the password
+            
+          case None =>
+            context.log.error("Received challenge but no password stored")
+        }
+        
+      case success: blackjack.security.LoginSuccess =>
+        context.log.info("Login successful for user: {}", success.username)
+        currentSessionToken = Some(success.sessionToken)
+        nameOpt = Some(success.username) // Update the stored username
+        
+        Platform.runLater {
+          println(s"Successfully logged in as: ${success.username}")
+          println(s"Session expires at: ${new java.util.Date(success.expiresAt)}")
+        }
+        
+      case failure: blackjack.security.LoginFailure =>
+        context.log.warning("Login failed: {}", failure.message)
+        currentSessionToken = None
+        pendingChallenge = None
+        pendingPassword = None
+        
+        Platform.runLater {
+          println(s"Login failed: ${failure.message}")
+          failure.retryAfterMs.foreach { retryMs =>
+            println(s"Please wait ${retryMs / 1000} seconds before retrying")
+          }
+        }
+    }
+  }
+  
+  /**
+   * Simple password hashing for challenge response.
+   * This should match the server's expectation.
+   */
+  private def hashPassword(password: String): String = {
+    val digest = java.security.MessageDigest.getInstance("SHA-256")
+    val hash = digest.digest(password.getBytes("UTF-8"))
+    java.util.Base64.getEncoder.encodeToString(hash)
+  }
 }
