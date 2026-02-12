@@ -8,6 +8,8 @@ import akka.cluster.ClusterEvent.{MemberEvent, ReachabilityEvent, ReachableMembe
 import akka.cluster.typed._
 import blackjack.model.{CardMeta, User}
 import blackjack.protocol.JsonSerializable
+import blackjack.validation.{ValidationUtils, MessageValidators, SecurityLogger}
+import blackjack.validation.ValidationUtils.{Valid, Invalid}
 import scalafx.application.Platform
 import scalafx.collections.ObservableHashSet
 
@@ -126,6 +128,16 @@ object Client {
 
   def messageStarted(): Behavior[Client.Command] =
     Behaviors.receive[Client.Command] { (context, message) =>
+      
+      // Rate limiting check for all incoming messages
+      val sourceId = context.self.path.toString
+      ValidationUtils.checkRateLimit(sourceId) match {
+        case Invalid(errors) =>
+          SecurityLogger.logValidationFailure(errors, message.getClass.getSimpleName, sourceId)
+          return Behaviors.same
+        case Valid(_) => // Continue processing
+      }
+      
       message match {
         case ReachabilityChange(reachabilityEvent) =>
           reachabilityEvent match {
@@ -158,21 +170,52 @@ object Client {
           }
           Behaviors.same
         case SendInvitation(target) =>
-          target ! ReceiveInvitation(User(ClientMem.ownName, context.self))
-          Behaviors.same
-        case ReceiveInvitation(from) =>
-          Platform.runLater {
-            Lobby.control.playerInvited(from)
+          MessageValidators.validateBetAction(target) match {
+            case Valid(validTarget) =>
+              validTarget ! ReceiveInvitation(User(ClientMem.ownName, context.self))
+              Behaviors.same
+            case Invalid(errors) =>
+              SecurityLogger.logValidationFailure(errors, "SendInvitation", sourceId)
+              Behaviors.same
           }
-          Behaviors.same
+        case ReceiveInvitation(from) =>
+          MessageValidators.validateReceiveInvitation(from) match {
+            case Valid(validUser) =>
+              Platform.runLater {
+                Lobby.control.playerInvited(validUser)
+              }
+              Behaviors.same
+            case Invalid(errors) =>
+              SecurityLogger.logValidationFailure(errors, "ReceiveInvitation", sourceId)
+              if (errors.exists(_.severity == ValidationUtils.Critical)) {
+                SecurityLogger.logSecurityEvent(
+                  "MALICIOUS_INVITATION",
+                  s"Potential attack via invitation from user: ${from.name}",
+                  sourceId
+                )
+              }
+              Behaviors.same
+          }
         case AcceptInvitation(sender) =>
-          roomList += User(ClientMem.ownName, context.self)
-          ClientMem.hostRef = Option(sender.ref)
-          sender.ref ! InvitationResponse(choice = true, User(ClientMem.ownName, context.self))
-          Behaviors.same
+          MessageValidators.validateInvitationResponse(sender) match {
+            case Valid(validSender) =>
+              roomList += User(ClientMem.ownName, context.self)
+              ClientMem.hostRef = Option(validSender.ref)
+              validSender.ref ! InvitationResponse(choice = true, User(ClientMem.ownName, context.self))
+              Behaviors.same
+            case Invalid(errors) =>
+              SecurityLogger.logValidationFailure(errors, "AcceptInvitation", sourceId)
+              Behaviors.same
+          }
         case RejectInvitation(sender) =>
-          sender.ref ! InvitationResponse(choice = false, User(ClientMem.ownName, context.self))
-          Behaviors.same
+          MessageValidators.validateInvitationResponse(sender) match {
+            case Valid(validSender) =>
+              validSender.ref ! InvitationResponse(choice = false, User(ClientMem.ownName, context.self))
+              Behaviors.same
+            case Invalid(errors) =>
+              SecurityLogger.logValidationFailure(errors, "RejectInvitation", sourceId)
+              Behaviors.same
+          }
         case InvitationResponse(choice, from) =>
           if (choice) { //If accepted invitation
             roomList += from
@@ -189,37 +232,73 @@ object Client {
           }
           Behaviors.same
         case AddToRoomList(from) =>
-          roomList += from
-          Behaviors.same
+          MessageValidators.validateUser(from.name, from.ref) match {
+            case Valid(validUser) =>
+              roomList += validUser
+              Behaviors.same
+            case Invalid(errors) =>
+              SecurityLogger.logValidationFailure(errors, "AddToRoomList", sourceId)
+              Behaviors.same
+          }
         case RemoveFromRoomList(from) =>
-          roomList -= from
-          Behaviors.same
+          MessageValidators.validateUser(from.name, from.ref) match {
+            case Valid(validUser) =>
+              roomList -= validUser
+              Behaviors.same
+            case Invalid(errors) =>
+              SecurityLogger.logValidationFailure(errors, "RemoveFromRoomList", sourceId)
+              Behaviors.same
+          }
         case ResetRoomList =>
           roomList.clear()
           ClientMem.hostRef = None
           Behaviors.same
         case HostLeaveRoom(target) =>
-          target.ref ! Client.HostLeaveRoomReceive
-          Behaviors.same
+          MessageValidators.validateUser(target.name, target.ref) match {
+            case Valid(validTarget) =>
+              validTarget.ref ! Client.HostLeaveRoomReceive
+              Behaviors.same
+            case Invalid(errors) =>
+              SecurityLogger.logValidationFailure(errors, "HostLeaveRoom", sourceId)
+              Behaviors.same
+          }
         case HostLeaveRoomReceive =>
           Platform.runLater {
             Lobby.control.hostLeft()
           }
           Behaviors.same
         case ClientLeaveRoom(target) =>
-          target.ref ! Client.ClientLeaveRoomReceive(User(ClientMem.ownName, context.self)) //Announce leaving
-          Behaviors.same
-        case ClientLeaveRoomReceive(from) =>
-          ClientMem.ownRef.foreach(_ ! Client.RemoveFromRoomList(from))
-          Platform.runLater {
-            if (ClientMem.isPlaying)
-            Board.control.clientSuddenLeft(from)
+          MessageValidators.validateUser(target.name, target.ref) match {
+            case Valid(validTarget) =>
+              validTarget.ref ! Client.ClientLeaveRoomReceive(User(ClientMem.ownName, context.self)) //Announce leaving
+              Behaviors.same
+            case Invalid(errors) =>
+              SecurityLogger.logValidationFailure(errors, "ClientLeaveRoom", sourceId)
+              Behaviors.same
           }
-          Behaviors.same
+        case ClientLeaveRoomReceive(from) =>
+          MessageValidators.validateUser(from.name, from.ref) match {
+            case Valid(validUser) =>
+              ClientMem.ownRef.foreach(_ ! Client.RemoveFromRoomList(validUser))
+              Platform.runLater {
+                if (ClientMem.isPlaying)
+                Board.control.clientSuddenLeft(validUser)
+              }
+              Behaviors.same
+            case Invalid(errors) =>
+              SecurityLogger.logValidationFailure(errors, "ClientLeaveRoomReceive", sourceId)
+              Behaviors.same
+          }
 
         case GameStart(target) =>
-          target ! Client.GameStartReceive
-          Behaviors.same
+          MessageValidators.validateGameStart(target) match {
+            case Valid(validTarget) =>
+              validTarget ! Client.GameStartReceive
+              Behaviors.same
+            case Invalid(errors) =>
+              SecurityLogger.logValidationFailure(errors, "GameStart", sourceId)
+              Behaviors.same
+          }
         case GameStartReceive =>
           Platform.runLater {
             Lobby.control.gameLoad()
@@ -227,8 +306,14 @@ object Client {
           Behaviors.same
 
         case RoundStart(target) =>
-          target.ref ! Client.RoundStartReceive
-          Behaviors.same
+          MessageValidators.validateRoundStart(target) match {
+            case Valid(validTarget) =>
+              validTarget.ref ! Client.RoundStartReceive
+              Behaviors.same
+            case Invalid(errors) =>
+              SecurityLogger.logValidationFailure(errors, "RoundStart", sourceId)
+              Behaviors.same
+          }
         case RoundStartReceive =>
           Platform.runLater {
             Board.control.roundStartReceive()
@@ -236,69 +321,170 @@ object Client {
           Behaviors.same
 
         case GiveCard(cardMeta, target) =>
-          target.ref ! Client.ReceiveCard(cardMeta)
-          Behaviors.same
-        case ReceiveCard(cardMeta) =>
-          Platform.runLater {
-            Board.control.updateCard(cardMeta)
+          MessageValidators.validateGiveCard(cardMeta, target) match {
+            case Valid((validCardMeta, validTarget)) =>
+              validTarget.ref ! Client.ReceiveCard(validCardMeta)
+              Behaviors.same
+            case Invalid(errors) =>
+              SecurityLogger.logValidationFailure(errors, "GiveCard", sourceId)
+              if (errors.exists(_.severity == ValidationUtils.Critical)) {
+                SecurityLogger.logSecurityEvent(
+                  "MALICIOUS_CARD_DEAL",
+                  s"Invalid card data detected: ${cardMeta}",
+                  sourceId
+                )
+              }
+              Behaviors.same
           }
-          Behaviors.same
+        case ReceiveCard(cardMeta) =>
+          MessageValidators.validateCardMeta(cardMeta) match {
+            case Valid(validCardMeta) =>
+              Platform.runLater {
+                Board.control.updateCard(validCardMeta)
+              }
+              Behaviors.same
+            case Invalid(errors) =>
+              SecurityLogger.logValidationFailure(errors, "ReceiveCard", sourceId)
+              Behaviors.same
+          }
 
         case AnnounceTurn(currentUser, target) =>
-          target.ref ! Client.AnnounceTurnReceive(currentUser)
-          Behaviors.same
+          MessageValidators.validateAnnounceTurn(currentUser, target) match {
+            case Valid((validCurrentUser, validTarget)) =>
+              validTarget.ref ! Client.AnnounceTurnReceive(validCurrentUser)
+              Behaviors.same
+            case Invalid(errors) =>
+              SecurityLogger.logValidationFailure(errors, "AnnounceTurn", sourceId)
+              Behaviors.same
+          }
         case AnnounceTurnReceive(currentUser) =>
-          Platform.runLater {
-            Board.control.announceTurnReceive(currentUser)
+          MessageValidators.validatePlayerAction(currentUser) match {
+            case Valid(validUser) =>
+              Platform.runLater {
+                Board.control.announceTurnReceive(validUser)
+              }
+              Behaviors.same
+            case Invalid(errors) =>
+              SecurityLogger.logValidationFailure(errors, "AnnounceTurnReceive", sourceId)
+              Behaviors.same
           }
-          Behaviors.same
         case PlayerHit(currentUser) =>
-          Platform.runLater {
-            Board.control.playerHitReceive(currentUser)
+          MessageValidators.validatePlayerAction(currentUser) match {
+            case Valid(validUser) =>
+              Platform.runLater {
+                Board.control.playerHitReceive(validUser)
+              }
+              Behaviors.same
+            case Invalid(errors) =>
+              SecurityLogger.logValidationFailure(errors, "PlayerHit", sourceId)
+              Behaviors.same
           }
-          Behaviors.same
         case PlayerStand(currentUser) =>
-          Platform.runLater {
-            Board.control.playerStandReceive(currentUser)
+          MessageValidators.validatePlayerAction(currentUser) match {
+            case Valid(validUser) =>
+              Platform.runLater {
+                Board.control.playerStandReceive(validUser)
+              }
+              Behaviors.same
+            case Invalid(errors) =>
+              SecurityLogger.logValidationFailure(errors, "PlayerStand", sourceId)
+              Behaviors.same
           }
-          Behaviors.same
 
         case IncreaseBetSend(hostRef) =>
-          hostRef ! Client.IncreaseBetReceive(User(ClientMem.ownName, context.self))
-          Behaviors.same
-        case IncreaseBetReceive(from) =>
-          Platform.runLater {
-            Board.control.increaseBetReceive(from)
+          MessageValidators.validateBetAction(hostRef) match {
+            case Valid(validHostRef) =>
+              validHostRef ! Client.IncreaseBetReceive(User(ClientMem.ownName, context.self))
+              Behaviors.same
+            case Invalid(errors) =>
+              SecurityLogger.logValidationFailure(errors, "IncreaseBetSend", sourceId)
+              Behaviors.same
           }
-          Behaviors.same
+        case IncreaseBetReceive(from) =>
+          MessageValidators.validateBetActionReceive(from) match {
+            case Valid(validUser) =>
+              Platform.runLater {
+                Board.control.increaseBetReceive(validUser)
+              }
+              Behaviors.same
+            case Invalid(errors) =>
+              SecurityLogger.logValidationFailure(errors, "IncreaseBetReceive", sourceId)
+              Behaviors.same
+          }
 
         case DecreaseBetSend(hostRef) =>
-          hostRef ! Client.DecreaseBetReceive(User(ClientMem.ownName, context.self))
-          Behaviors.same
-        case DecreaseBetReceive(from) =>
-          Platform.runLater {
-            Board.control.decreaseBetReceive(from)
+          MessageValidators.validateBetAction(hostRef) match {
+            case Valid(validHostRef) =>
+              validHostRef ! Client.DecreaseBetReceive(User(ClientMem.ownName, context.self))
+              Behaviors.same
+            case Invalid(errors) =>
+              SecurityLogger.logValidationFailure(errors, "DecreaseBetSend", sourceId)
+              Behaviors.same
           }
-          Behaviors.same
+        case DecreaseBetReceive(from) =>
+          MessageValidators.validateBetActionReceive(from) match {
+            case Valid(validUser) =>
+              Platform.runLater {
+                Board.control.decreaseBetReceive(validUser)
+              }
+              Behaviors.same
+            case Invalid(errors) =>
+              SecurityLogger.logValidationFailure(errors, "DecreaseBetReceive", sourceId)
+              Behaviors.same
+          }
 
         case UpdateBet(target, user, amt) =>
-          target.ref ! Client.UpdateBetReceive(user, amt)
-          Behaviors.same
-        case UpdateBetReceive(user, amt) =>
-          Platform.runLater {
-            Board.control.updateBetReceive(user, amt)
+          MessageValidators.validateUpdateBet(target, user, amt) match {
+            case Valid((validTarget, validUser, validAmt)) =>
+              validTarget.ref ! Client.UpdateBetReceive(validUser, validAmt)
+              Behaviors.same
+            case Invalid(errors) =>
+              SecurityLogger.logValidationFailure(errors, "UpdateBet", sourceId)
+              if (errors.exists(_.severity == ValidationUtils.Critical)) {
+                SecurityLogger.logSecurityEvent(
+                  "MALICIOUS_BET_UPDATE",
+                  s"Invalid bet amount detected: $amt",
+                  sourceId
+                )
+              }
+              Behaviors.same
           }
-          Behaviors.same
+        case UpdateBetReceive(user, amt) =>
+          ValidationUtils.combine(
+            MessageValidators.validateUser(user.name, user.ref),
+            ValidationUtils.validateBetAmount(amt)
+          )((validUser, validAmt) => (validUser, validAmt)) match {
+            case Valid((validUser, validAmt)) =>
+              Platform.runLater {
+                Board.control.updateBetReceive(validUser, validAmt)
+              }
+              Behaviors.same
+            case Invalid(errors) =>
+              SecurityLogger.logValidationFailure(errors, "UpdateBetReceive", sourceId)
+              Behaviors.same
+          }
 
         case ConfirmBetSend(hostRef) =>
-          hostRef ! Client.ConfirmBetReceive(User(ClientMem.ownName, context.self))
-          Behaviors.same
-        case ConfirmBetReceive(from) =>
-          Platform.runLater {
-            Board.control.confirmBetReceive(from)
+          MessageValidators.validateConfirmBetSend(hostRef) match {
+            case Valid(validHostRef) =>
+              validHostRef ! Client.ConfirmBetReceive(User(ClientMem.ownName, context.self))
+              Behaviors.same
+            case Invalid(errors) =>
+              SecurityLogger.logValidationFailure(errors, "ConfirmBetSend", sourceId)
+              Behaviors.same
           }
-          from.ref ! ConfirmBetReceiveAck
-          Behaviors.same
+        case ConfirmBetReceive(from) =>
+          MessageValidators.validateConfirmBetReceive(from) match {
+            case Valid(validUser) =>
+              Platform.runLater {
+                Board.control.confirmBetReceive(validUser)
+              }
+              validUser.ref ! ConfirmBetReceiveAck
+              Behaviors.same
+            case Invalid(errors) =>
+              SecurityLogger.logValidationFailure(errors, "ConfirmBetReceive", sourceId)
+              Behaviors.same
+          }
         case ConfirmBetReceiveAck =>
           Platform.runLater {
             Board.control.confirmBetReceiveAck()
@@ -306,17 +492,42 @@ object Client {
           Behaviors.same
 
         case UpdateBalAndBet(target, player, bal, bet) =>
-          target.ref ! Client.UpdateBalAndBetReceive(player, bal, bet)
-          Behaviors.same
-        case UpdateBalAndBetReceive(player, bal, bet) =>
-          Platform.runLater {
-            Board.control.updateBalAndBetReceive(player, bal, bet)
+          MessageValidators.validateUpdateBalAndBet(target, player, bal, bet) match {
+            case Valid((validTarget, validPlayer, validBal, validBet)) =>
+              validTarget.ref ! Client.UpdateBalAndBetReceive(validPlayer, validBal, validBet)
+              Behaviors.same
+            case Invalid(errors) =>
+              SecurityLogger.logValidationFailure(errors, "UpdateBalAndBet", sourceId)
+              if (errors.exists(_.severity == ValidationUtils.Critical)) {
+                SecurityLogger.logSecurityEvent(
+                  "MALICIOUS_BALANCE_UPDATE",
+                  s"Invalid balance/bet values: bal=$bal, bet=$bet",
+                  sourceId
+                )
+              }
+              Behaviors.same
           }
-          Behaviors.same
+        case UpdateBalAndBetReceive(player, bal, bet) =>
+          MessageValidators.validateUpdateBalAndBet(User("", context.self), player, bal, bet) match {
+            case Valid((_, validPlayer, validBal, validBet)) =>
+              Platform.runLater {
+                Board.control.updateBalAndBetReceive(validPlayer, validBal, validBet)
+              }
+              Behaviors.same
+            case Invalid(errors) =>
+              SecurityLogger.logValidationFailure(errors, "UpdateBalAndBetReceive", sourceId)
+              Behaviors.same
+          }
 
         case AnnounceHouseWin(target) =>
-          target.ref ! Client.AnnounceHouseWinReceive
-          Behaviors.same
+          MessageValidators.validateAnnounceHouseWin(target) match {
+            case Valid(validTarget) =>
+              validTarget.ref ! Client.AnnounceHouseWinReceive
+              Behaviors.same
+            case Invalid(errors) =>
+              SecurityLogger.logValidationFailure(errors, "AnnounceHouseWin", sourceId)
+              Behaviors.same
+          }
         case AnnounceHouseWinReceive =>
           Platform.runLater {
             Board.control.announceHouseWin()
@@ -324,14 +535,39 @@ object Client {
           Behaviors.same
 
         case AnnounceWinResult(target, playerResult) =>
-          target.ref ! Client.AnnounceWinResultReceive(playerResult)
-          Behaviors.same
-        case AnnounceWinResultReceive(playerResult) =>
-          Platform.runLater {
-            Board.control.announceWinResult(playerResult)
+          MessageValidators.validateAnnounceWinResult(target, playerResult) match {
+            case Valid((validTarget, validResult)) =>
+              validTarget.ref ! Client.AnnounceWinResultReceive(validResult)
+              Behaviors.same
+            case Invalid(errors) =>
+              SecurityLogger.logValidationFailure(errors, "AnnounceWinResult", sourceId)
+              if (errors.exists(_.severity == ValidationUtils.Critical)) {
+                SecurityLogger.logSecurityEvent(
+                  "MALICIOUS_WIN_RESULT",
+                  s"Invalid win result detected: $playerResult",
+                  sourceId
+                )
+              }
+              Behaviors.same
           }
-          Behaviors.same
-        case _=>
+        case AnnounceWinResultReceive(playerResult) =>
+          ValidationUtils.validateWinResult(playerResult) match {
+            case Valid(validResult) =>
+              Platform.runLater {
+                Board.control.announceWinResult(validResult)
+              }
+              Behaviors.same
+            case Invalid(errors) =>
+              SecurityLogger.logValidationFailure(errors, "AnnounceWinResultReceive", sourceId)
+              Behaviors.same
+          }
+        case unknown =>
+          SecurityLogger.logSecurityEvent(
+            "UNKNOWN_MESSAGE_TYPE",
+            s"Received unexpected message type: ${unknown.getClass.getSimpleName}",
+            sourceId,
+            Map("messageContent" -> unknown.toString.take(200))
+          )
           Behaviors.unhandled
       }
     }.receiveSignal {
@@ -377,9 +613,22 @@ object Client {
             }
             Behaviors.same
           case StartJoin(name) =>
-            nameOpt = Option(name)
-            remoteOpt.foreach (_ ! Server.JoinChat(name, context.self))
-            Behaviors.same
+            MessageValidators.validateStartJoin(name) match {
+              case Valid(validName) =>
+                nameOpt = Option(validName)
+                remoteOpt.foreach (_ ! Server.JoinChat(validName, context.self))
+                Behaviors.same
+              case Invalid(errors) =>
+                SecurityLogger.logValidationFailure(errors, "StartJoin", context.self.path.toString)
+                if (errors.exists(_.severity == ValidationUtils.Critical)) {
+                  SecurityLogger.logSecurityEvent(
+                    "MALICIOUS_JOIN_ATTEMPT",
+                    s"Potential attack via player name: $name",
+                    context.self.path.toString
+                  )
+                }
+                Behaviors.same
+            }
           case Client.Joined(x) =>
             Platform.runLater {
               Lobby.control.playerJoined()
